@@ -7,10 +7,18 @@ struct Directory(PathBuf);
 
 impl Directory {
     fn new(name: &str) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("urbanflow-desktop-{}-{name}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
+        let mut attempt = 0;
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "urbanflow-desktop-{}-{name}-{attempt}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(error) => panic!("{}: {error}", path.display()),
+            }
+        }
     }
 }
 
@@ -90,6 +98,15 @@ fn save_result_as(app: &mut gpui::TestAppContext, view: &Entity<Desktop>, path: 
         app.simulate_prompt_answer("Replace");
         app.run_until_parked();
     }
+}
+
+fn save_recording(
+    recording: &Recording,
+    path: &Path,
+    selected: &files::ScenarioFile,
+) -> Result<(), String> {
+    let destination = recording.prepare_save(path, selected)?;
+    recording.save(destination, selected)
 }
 
 #[test]
@@ -185,8 +202,7 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
         let before = fs::read(&path).unwrap();
 
         assert!(
-            recording
-                .save(&path, &selected.source, true)
+            save_recording(&recording, &path, &selected.source)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -203,16 +219,14 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
         let before = fs::read(&renamed).unwrap();
 
         assert!(
-            recording
-                .save(&renamed, &selected.source, true)
+            save_recording(&recording, &renamed, &selected.source)
                 .unwrap_err()
                 .contains("distinct")
         );
         assert_eq!(fs::read(&renamed).unwrap(), before);
 
         assert!(
-            recording
-                .save(path, &selected.source, true)
+            save_recording(&recording, path, &selected.source)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -220,8 +234,7 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
 
         if aliases_on_this_volume {
             assert!(
-                recording
-                    .save(&alias, &selected.source, true)
+                save_recording(&recording, &alias, &selected.source)
                     .unwrap_err()
                     .contains("distinct")
             );
@@ -229,11 +242,7 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
         }
     }
 
-    assert!(
-        recording
-            .save(&directory.0, &selected.source, true)
-            .is_err()
-    );
+    assert!(save_recording(&recording, &directory.0, &selected.source).is_err());
     assert_eq!(fs::read(directory.0.join("saved.json")).unwrap(), original);
 
     fs::write(directory.0.join("after-cancel.json"), "older result").unwrap();
@@ -262,8 +271,7 @@ fn hard_links_to_renamed_inputs_remain_protected() {
         fs::hard_link(&renamed, &link).unwrap();
 
         assert!(
-            recording
-                .save(&link, &selected.source, true)
+            save_recording(&recording, &link, &selected.source)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -429,8 +437,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
         let alias = via.join(path.file_name().unwrap());
 
         assert!(
-            recording
-                .save(&alias, &selection.source, true)
+            save_recording(&recording, &alias, &selection.source)
                 .unwrap_err()
                 .contains("symbolic link")
         );
@@ -460,8 +467,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
 
     for path in paths {
         assert!(
-            recording
-                .save(path, &selection.source, true)
+            save_recording(&recording, path, &selection.source)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -469,8 +475,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
     }
 
     assert!(
-        recording
-            .save(&original, &selection.source, true)
+        save_recording(&recording, &original, &selection.source)
             .unwrap_err()
             .contains("distinct")
     );
@@ -486,8 +491,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
 
     for path in [&original, &revised] {
         assert!(
-            recording
-                .save(path, &selection.source, true)
+            save_recording(&recording, path, &selection.source)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -498,7 +502,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
     fs::create_dir(&exports).unwrap();
 
     let result = exports.join("result.json");
-    recording.save(&result, &selection.source, true).unwrap();
+    save_recording(&recording, &result, &selection.source).unwrap();
 
     fs::remove_file(&selected).unwrap();
 
@@ -506,18 +510,13 @@ fn save_protects_replaced_and_retargeted_input_links() {
     symlink_file(circular, &selected).unwrap();
 
     fs::write(&result, "previous result").unwrap();
-    recording.save(&result, &selection.source, true).unwrap();
+    save_recording(&recording, &result, &selection.source).unwrap();
 
     assert_eq!(results::load(result).unwrap().trace, recording.data.trace);
-    assert!(
-        recording
-            .save(&via.join("selected.json"), &selection.source, true)
-            .is_err()
-    );
+    assert!(save_recording(&recording, &via.join("selected.json"), &selection.source).is_err());
     assert_eq!(fs::read_link(&selected).unwrap(), circular);
     assert!(
-        recording
-            .save(&moved, &selection.source, true)
+        save_recording(&recording, &moved, &selection.source)
             .unwrap_err()
             .contains("distinct")
     );
@@ -561,7 +560,7 @@ fn new_results_can_be_saved_without_permission_to_create_subdirectories() {
         let recording = opened.run().unwrap();
         let result = outputs.join(result);
 
-        recording.save(&result, &opened.source, true).unwrap();
+        save_recording(&recording, &result, &opened.source).unwrap();
 
         assert_eq!(results::load(result).unwrap().trace, recording.data.trace);
     }
@@ -638,7 +637,7 @@ fn new_results_inherit_the_same_acl_as_a_directly_created_file() {
     );
 
     fs::remove_file(&result).unwrap();
-    recording.save(&result, &selection.source, true).unwrap();
+    save_recording(&recording, &result, &selection.source).unwrap();
 
     assert_eq!(acl(), expected);
     assert_eq!(results::load(result).unwrap().trace, recording.data.trace);
@@ -745,7 +744,7 @@ fn save_can_replace_a_result_without_reading_its_contents() {
     let selection = OpenedScenario::open(&input).unwrap();
     let recording = selection.run().unwrap();
 
-    recording.save(&result, &selection.source, true).unwrap();
+    save_recording(&recording, &result, &selection.source).unwrap();
 
     #[cfg(unix)]
     {
@@ -794,7 +793,7 @@ fn save_survives_an_input_directory_becoming_a_file() {
     fs::write(&parent, "a regular file").unwrap();
 
     for _ in 0..2 {
-        recording.save(&saved, &selection.source, true).unwrap();
+        save_recording(&recording, &saved, &selection.source).unwrap();
         assert_eq!(results::load(&saved).unwrap().trace, recording.data.trace);
     }
 }
@@ -826,8 +825,7 @@ fn opened_scenario_allows_exclusive_edits_and_keeps_the_recorded_input() {
     fs::rename(input, &moved).unwrap();
 
     assert!(
-        recording
-            .save(&moved, &selection.source, true)
+        save_recording(&recording, &moved, &selection.source)
             .unwrap_err()
             .contains("distinct")
     );
@@ -986,6 +984,85 @@ fn replacing_a_result_requires_confirmation_after_the_picker() {
         } else {
             assert_eq!(results::load(&saved).unwrap().trace, recording.data.trace);
         }
+    }
+
+    app.quit();
+}
+
+#[test]
+fn replacement_consent_expires_when_the_observed_result_changes() {
+    let directory = Directory::new("changed-result");
+    let input = directory.0.join("scenario.json");
+    let saved = directory.0.join("result.json");
+    let mut app = gpui::TestAppContext::single();
+    let (window, view) = window_with_recording(&mut app, &input);
+    let recording = app.read(|cx| view.read(cx).recording.clone().unwrap());
+    let mut events = gpui::VisualTestContext::from_window(window, &app);
+
+    for change in ["replacement", "size", "modified", "removal"] {
+        fs::write(&saved, "previous result").unwrap();
+        let modified = fs::metadata(&saved).unwrap().modified().unwrap();
+
+        start_save(&mut app, &view);
+        app.run_until_parked();
+        app.simulate_new_path_selection(|_| Some(saved.clone()));
+        app.run_until_parked();
+
+        assert!(app.has_pending_prompt());
+        assert!(!events.simulate_close());
+
+        match change {
+            "replacement" => {
+                let replacement = directory.0.join("another-save.json");
+                fs::write(&replacement, "newer recording").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&replacement)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+                fs::rename(replacement, &saved).unwrap();
+            }
+            "size" => {
+                fs::write(&saved, "a longer recording").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&saved)
+                    .unwrap()
+                    .set_modified(modified)
+                    .unwrap();
+            }
+            "modified" => {
+                fs::write(&saved, "newer recording").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&saved)
+                    .unwrap()
+                    .set_modified(modified + std::time::Duration::from_secs(2))
+                    .unwrap();
+            }
+            "removal" => fs::remove_file(&saved).unwrap(),
+            _ => unreachable!(),
+        }
+        let changed = fs::read(&saved).ok();
+
+        app.simulate_prompt_answer("Replace");
+        app.run_until_parked();
+
+        assert_eq!(fs::read(&saved).ok(), changed, "{change}");
+        assert_eq!(fs::read_to_string(&input).unwrap(), DEMO_SCENARIO);
+        app.read(|cx| {
+            let desktop = view.read(cx);
+            assert!(matches!(desktop.activity, Activity::Idle));
+            assert!(desktop.status.contains("output changed"), "{change}");
+            assert!(Arc::ptr_eq(desktop.recording.as_ref().unwrap(), &recording));
+            assert!(cx.windows().contains(&window));
+        });
+
+        save_result_as(&mut app, &view, &saved);
+        assert_eq!(results::load(&saved).unwrap().trace, recording.data.trace);
+        assert!(app.read(|cx| cx.windows().contains(&window)));
+        assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);
     }
 
     app.quit();

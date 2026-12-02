@@ -202,20 +202,21 @@ impl Desktop {
                     return Ok(Change::Cancelled);
                 };
 
-                let overwrite = cx
+                let destination = cx
                     .background_spawn({
                         let path = path.clone();
-                        let inputs = [recording.source.clone(), selected.clone()];
+                        let recording = recording.clone();
+                        let selected = selected.clone();
                         async move {
-                            let destination = files::output_path(&path, &[&inputs[0], &inputs[1]])
-                                .map_err(io::Error::other)?;
-                            destination.try_exists()
+                            recording
+                                .prepare_save(&path, &selected)
+                                .map_err(io::Error::other)
                         }
                     })
                     .await?;
 
                 // The native picker returns only a path, so confirm any existing destination here.
-                if overwrite {
+                if destination.replaces_existing() {
                     let answer = window.update(cx, |_, window, cx| {
                         window.prompt(
                             PromptLevel::Warning,
@@ -232,7 +233,7 @@ impl Desktop {
 
                 cx.background_spawn(async move {
                     recording
-                        .save(&path, &selected, overwrite)
+                        .save(destination, &selected)
                         .map_err(io::Error::other)?;
                     Ok(Change::Saved(path))
                 })

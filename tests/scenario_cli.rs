@@ -17,10 +17,19 @@ struct RunDirectory(PathBuf);
 
 impl RunDirectory {
     fn new(name: &str) -> Self {
-        let directory =
-            Self(std::env::temp_dir().join(format!("urbanflow-cli-{}-{name}", std::process::id())));
-
-        fs::create_dir(&directory.0).unwrap();
+        let directory = (0u64..)
+            .find_map(|attempt| {
+                let path = std::env::temp_dir().join(format!(
+                    "urbanflow-cli-{}-{name}-{attempt}",
+                    std::process::id()
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => Some(Self(path)),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    Err(error) => panic!("{}: {error}", path.display()),
+                }
+            })
+            .unwrap();
         fs::write(directory.0.join("scenario.json"), RAIL).unwrap();
 
         directory
@@ -127,9 +136,10 @@ fn cli_and_desktop_save_the_same_bounded_recording(#[case] limit: u64, #[case] c
 
     for _ in 0..2 {
         let recording = scenario.run().unwrap();
-        recording
-            .save(&desktop_output, &scenario.source, true)
+        let destination = recording
+            .prepare_save(&desktop_output, &scenario.source)
             .unwrap();
+        recording.save(destination, &scenario.source).unwrap();
 
         assert_eq!(fs::read_to_string(&desktop_output).unwrap(), json);
         assert_eq!(recording.data.trace, saved.trace);
@@ -566,7 +576,7 @@ fn directory_endings_on_file_arguments_preserve_previous_results() {
     );
     assert!(
         recording
-            .save(&with_ending(&result, "/."), &opened.source, true)
+            .prepare_save(&with_ending(&result, "/."), &opened.source)
             .is_err_and(|error| error.contains("filename"))
     );
 
@@ -727,11 +737,11 @@ fn unresolved_output_links_preserve_both_outputs(#[case] link: usize, #[case] ot
 
     if link == 1 {
         let opened = desktop::OpenedScenario::open(Path::new(&args[0])).unwrap();
-        let error = opened
-            .run()
-            .unwrap()
-            .save(chosen, &opened.source, true)
-            .unwrap_err();
+        let recording = opened.run().unwrap();
+        let error = match recording.prepare_save(chosen, &opened.source) {
+            Ok(_) => panic!("dangling output link must be rejected"),
+            Err(error) => error,
+        };
 
         assert!(error.contains("symbolic link"), "{error}");
     }

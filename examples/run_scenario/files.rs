@@ -3,10 +3,11 @@
 use std::fs::{self, File};
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[cfg(not(windows))]
 use same_file::Handle;
@@ -17,6 +18,77 @@ pub(crate) struct ScenarioFile {
     pub(crate) path: PathBuf,
     resolved_path: PathBuf,
     handle: Handle,
+}
+
+/// Pins the file observed before a desktop replacement prompt without reading its contents.
+#[allow(dead_code)] // The CLI does not ask for replacement consent.
+pub(crate) struct FileVersion {
+    handle: Handle,
+    len: u64,
+    modified: SystemTime,
+}
+
+#[allow(dead_code)] // Also compiled by the CLI's shared file helpers.
+impl FileVersion {
+    pub(crate) fn capture(path: &Path) -> Result<Option<Self>, String> {
+        let io_error = |error| format!("{}: {error}", path.display());
+        let mut options = File::options();
+        #[cfg(windows)]
+        options.access_mode(0);
+        #[cfg(not(windows))]
+        options.read(true);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        options.custom_flags(libc::O_PATH);
+        #[cfg(target_vendor = "apple")]
+        options.custom_flags(libc::O_EVTONLY);
+        let opened = options.open(path);
+        // macOS event-only opens still require one allowed access mode.
+        #[cfg(target_vendor = "apple")]
+        let opened = opened.or_else(|error| {
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                options.read(false).write(true).open(path)
+            } else {
+                Err(error)
+            }
+        });
+        let file = match opened {
+            Ok(file) => file,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(io_error(error)),
+        };
+        let metadata = file.metadata().map_err(io_error)?;
+        if !metadata.is_file() {
+            return Err(format!("{}: output must be a regular file", path.display()));
+        }
+        Ok(Some(Self {
+            len: metadata.len(),
+            modified: metadata.modified().map_err(io_error)?,
+            handle: Handle::from_file(file).map_err(io_error)?,
+        }))
+    }
+
+    pub(crate) fn matches(&self, path: &Path) -> Result<bool, String> {
+        let Some(current) = Self::capture(path)? else {
+            return Ok(false);
+        };
+        #[cfg(windows)]
+        if self.handle.identity
+            != Handle::read_identity(&self.handle.file)
+                .map_err(|error| format!("{}: {error}", path.display()))?
+        {
+            return Ok(false);
+        }
+        Ok(self.handle == current.handle
+            && self.len == current.len
+            && self.modified == current.modified)
+    }
 }
 
 fn absolute_file_path(path: &Path) -> io::Result<PathBuf> {
