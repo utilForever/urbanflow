@@ -19,8 +19,8 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
 };
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity, PathPromptOptions, Role, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity, PathPromptOptions, PromptLevel, Role,
+    Window, WindowBounds, WindowOptions, div, prelude::*, px, size,
 };
 use workflow::{OpenedScenario, Recording};
 
@@ -181,7 +181,7 @@ impl Desktop {
         );
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
         let (Some(selected), Some(recording)) = (&self.scenario, self.recording.clone()) else {
             return;
         };
@@ -202,8 +202,38 @@ impl Desktop {
                     return Ok(Change::Cancelled);
                 };
 
+                let overwrite = cx
+                    .background_spawn({
+                        let path = path.clone();
+                        let inputs = [recording.source.clone(), selected.clone()];
+                        async move {
+                            let destination = files::output_path(&path, &[&inputs[0], &inputs[1]])
+                                .map_err(io::Error::other)?;
+                            destination.try_exists()
+                        }
+                    })
+                    .await?;
+
+                // The native picker returns only a path, so confirm any existing destination here.
+                if overwrite {
+                    let answer = window.update(cx, |_, window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "Replace the existing result?",
+                            Some(&path.display().to_string()),
+                            &["Cancel", "Replace"],
+                            cx,
+                        )
+                    })?;
+                    if answer.await? != 1 {
+                        return Ok(Change::Cancelled);
+                    }
+                }
+
                 cx.background_spawn(async move {
-                    recording.save(&path, &selected).map_err(io::Error::other)?;
+                    recording
+                        .save(&path, &selected, overwrite)
+                        .map_err(io::Error::other)?;
                     Ok(Change::Saved(path))
                 })
                 .await
@@ -258,7 +288,9 @@ impl Render for Desktop {
                 Button::new("save")
                     .label("Save result as…")
                     .disabled(busy || self.recording.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.save(window.window_handle(), cx)),
+                    ),
             );
         let selection = self.scenario.as_ref().map_or_else(
             || "Open a Rail scenario JSON file to run it.".to_owned(),

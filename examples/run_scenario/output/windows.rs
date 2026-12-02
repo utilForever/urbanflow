@@ -291,7 +291,7 @@ mod tests {
 
         assert!(
             staged
-                .replace(&path, |_| Ok(()))
+                .replace(&path, true, |_| Ok(()))
                 .unwrap_err()
                 .contains("integrity policy")
         );

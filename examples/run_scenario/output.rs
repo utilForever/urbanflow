@@ -243,6 +243,7 @@ impl StagedOutput {
     pub(crate) fn replace(
         mut self,
         destination: &Path,
+        overwrite: bool,
         before_rename: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         // A destination can appear or have its permissions tightened during staging.
@@ -255,12 +256,70 @@ impl StagedOutput {
         before_rename(&mut self)?;
         drop(self.file);
 
-        fs::rename(self.paths.data_path(), destination)
-            .map_err(|e| format!("{}: replacement: {e}", destination.display()))?;
+        let install = if overwrite {
+            fs::rename(self.paths.data_path(), destination)
+        } else {
+            rename_new(self.paths.data_path(), destination)
+        };
+        install.map_err(|e| format!("{}: replacement: {e}", destination.display()))?;
 
         self.paths.new_file = None;
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let source: Vec<_> = source.as_os_str().encode_wide().chain(Some(0)).collect();
+    let destination: Vec<_> = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let destination = CString::new(destination.as_os_str().as_bytes())?;
+    #[cfg(target_vendor = "apple")]
+    let result =
+        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) };
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let result = unsafe {
+        libc::renameat2(
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            destination.as_ptr(),
+            libc::RENAME_NOREPLACE as _,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(any(
+    windows,
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+)))]
+fn rename_new(source: &Path, destination: &Path) -> io::Result<()> {
+    fs::hard_link(source, destination)?;
+    fs::remove_file(source)
 }
 
 impl Drop for StagingPaths {

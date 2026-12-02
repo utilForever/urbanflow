@@ -25,7 +25,9 @@ const USAGE: &str = "usage: cargo run --example run_scenario -- <scenario.json> 
 /// components are rejected before recording or writing.
 ///
 /// New outputs inherit the chosen directory's file permissions. One new JSON
-/// output needs only a temporary sibling file. Replacements use sibling directories
+/// output needs only a temporary sibling file while its input remains in place. An
+/// unresolved input name in that folder can require a temporary directory for name checks.
+/// Replacements use sibling directories
 /// and retain the existing owner, group, and access rules. Native filename lookup
 /// rejects equivalent names even when both outputs are absent. A permission-copy
 /// failure, a Linux NFSv4 ACL, differing Windows mandatory integrity policies, or an
@@ -35,7 +37,9 @@ const USAGE: &str = "usage: cargo run --example run_scenario -- <scenario.json> 
 /// can leave the new HTML installed.
 /// Temporary files are removed on ordinary failures; crash durability is not
 /// guaranteed. Paths to the same file or directory entry are rejected, as are
-/// output directories and symbolic links whose targets cannot be resolved.
+/// output directories and symbolic links whose targets cannot be resolved. The chosen
+/// destination is checked again before replacement. Symbolic links and their parent
+/// paths must stay stable through the final check and replacement.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     let args: Vec<_> = args.into_iter().collect();
 
@@ -85,14 +89,14 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     let mut staged_result = StagedOutput::new(&result, &json, html.as_deref())?;
 
     if let Some((path, contents)) = html.as_deref().zip(rendered.as_deref()) {
-        StagedOutput::new(path, contents, Some(&result))?.replace(path, |staged_html| {
+        StagedOutput::new(path, contents, Some(&result))?.replace(path, true, |staged_html| {
             check_outputs()?;
             check_destination(&mut staged_result, result_arg, &result, &inputs)?;
             check_destination(staged_html, Path::new(&args[2]), path, &inputs)
         })?;
     }
 
-    staged_result.replace(&result, |staged| {
+    staged_result.replace(&result, true, |staged| {
         check_outputs()?;
         check_destination(staged, result_arg, &result, &inputs)
     })?;

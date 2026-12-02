@@ -75,11 +75,21 @@ fn open_scenario(app: &mut gpui::TestAppContext, view: &Entity<Desktop>, path: O
     app.run_until_parked();
 }
 
+fn start_save(app: &mut gpui::TestAppContext, view: &Entity<Desktop>) {
+    let window = app.windows()[0];
+    view.update(app, |desktop, cx| desktop.save(window, cx));
+}
+
 fn save_result_as(app: &mut gpui::TestAppContext, view: &Entity<Desktop>, path: &Path) {
-    view.update(app, Desktop::save);
+    start_save(app, view);
     app.run_until_parked();
     app.simulate_new_path_selection(|_| Some(path.to_owned()));
     app.run_until_parked();
+
+    if app.has_pending_prompt() {
+        app.simulate_prompt_answer("Replace");
+        app.run_until_parked();
+    }
 }
 
 #[test]
@@ -88,7 +98,7 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
     let first = directory.0.join("first.json");
     let next = directory.0.join("next.json");
     let mut app = gpui::TestAppContext::single();
-    let view = app.new(|_| Desktop::new().unwrap());
+    let (_, view) = window_with_recording(&mut app, &first);
     let save = |app: &mut gpui::TestAppContext, name: &str| {
         let path = directory.0.join(name);
         save_result_as(app, &view, &path);
@@ -176,7 +186,7 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
 
         assert!(
             recording
-                .save(&path, &selected.source)
+                .save(&path, &selected.source, true)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -190,25 +200,19 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
 
         fs::rename(path, &renamed).unwrap();
 
-        let link = path.with_extension("link.json");
-
-        fs::hard_link(&renamed, &link).unwrap();
-
         let before = fs::read(&renamed).unwrap();
-
-        for alias in [&renamed, &link] {
-            assert!(
-                recording
-                    .save(alias, &selected.source)
-                    .unwrap_err()
-                    .contains("distinct")
-            );
-            assert_eq!(fs::read(alias).unwrap(), before);
-        }
 
         assert!(
             recording
-                .save(path, &selected.source)
+                .save(&renamed, &selected.source, true)
+                .unwrap_err()
+                .contains("distinct")
+        );
+        assert_eq!(fs::read(&renamed).unwrap(), before);
+
+        assert!(
+            recording
+                .save(path, &selected.source, true)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -217,7 +221,7 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
         if aliases_on_this_volume {
             assert!(
                 recording
-                    .save(&alias, &selected.source)
+                    .save(&alias, &selected.source, true)
                     .unwrap_err()
                     .contains("distinct")
             );
@@ -225,12 +229,47 @@ fn errors_and_cancel_preserve_the_last_run_and_its_inputs() {
         }
     }
 
-    assert!(recording.save(&directory.0, &selected.source).is_err());
+    assert!(
+        recording
+            .save(&directory.0, &selected.source, true)
+            .is_err()
+    );
     assert_eq!(fs::read(directory.0.join("saved.json")).unwrap(), original);
 
     fs::write(directory.0.join("after-cancel.json"), "older result").unwrap();
 
     assert_eq!(save(&mut app, "after-cancel.json"), original);
+}
+
+#[test]
+fn hard_links_to_renamed_inputs_remain_protected() {
+    let directory = Directory::new("hard-links");
+    let first = directory.0.join("first.json");
+    let next = directory.0.join("next.json");
+
+    fs::write(&first, DEMO_SCENARIO).unwrap();
+    fs::write(&next, DEMO_SCENARIO).unwrap();
+
+    let opened = OpenedScenario::open(&first).unwrap();
+    let recording = opened.run().unwrap();
+    let selected = OpenedScenario::open(&next).unwrap();
+
+    for path in [&first, &next] {
+        let renamed = path.with_extension("moved.json");
+        let link = path.with_extension("link.json");
+
+        fs::rename(path, &renamed).unwrap();
+        fs::hard_link(&renamed, &link).unwrap();
+
+        assert!(
+            recording
+                .save(&link, &selected.source, true)
+                .unwrap_err()
+                .contains("distinct")
+        );
+        assert_eq!(fs::read_to_string(&link).unwrap(), DEMO_SCENARIO);
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), DEMO_SCENARIO);
+    }
 }
 
 #[test]
@@ -295,7 +334,7 @@ fn reopening_the_same_file_marks_the_saved_result_until_run_succeeds() {
     let input = directory.0.join("scenario.json");
     let saved = directory.0.join("result.json");
     let mut app = gpui::TestAppContext::single();
-    let view = app.new(|_| Desktop::new().unwrap());
+    let (_, view) = window_with_recording(&mut app, &input);
     let check_display = |app: &gpui::TestAppContext, label: &str, tick| {
         app.read(|cx| {
             let (result, source) = view.read(cx).displayed_result();
@@ -391,7 +430,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
 
         assert!(
             recording
-                .save(&alias, &selection.source)
+                .save(&alias, &selection.source, true)
                 .unwrap_err()
                 .contains("symbolic link")
         );
@@ -422,7 +461,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
     for path in paths {
         assert!(
             recording
-                .save(path, &selection.source)
+                .save(path, &selection.source, true)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -431,7 +470,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
 
     assert!(
         recording
-            .save(&original, &selection.source)
+            .save(&original, &selection.source, true)
             .unwrap_err()
             .contains("distinct")
     );
@@ -448,7 +487,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
     for path in [&original, &revised] {
         assert!(
             recording
-                .save(path, &selection.source)
+                .save(path, &selection.source, true)
                 .unwrap_err()
                 .contains("distinct")
         );
@@ -459,7 +498,7 @@ fn save_protects_replaced_and_retargeted_input_links() {
     fs::create_dir(&exports).unwrap();
 
     let result = exports.join("result.json");
-    recording.save(&result, &selection.source).unwrap();
+    recording.save(&result, &selection.source, true).unwrap();
 
     fs::remove_file(&selected).unwrap();
 
@@ -467,18 +506,18 @@ fn save_protects_replaced_and_retargeted_input_links() {
     symlink_file(circular, &selected).unwrap();
 
     fs::write(&result, "previous result").unwrap();
-    recording.save(&result, &selection.source).unwrap();
+    recording.save(&result, &selection.source, true).unwrap();
 
     assert_eq!(results::load(result).unwrap().trace, recording.data.trace);
     assert!(
         recording
-            .save(&via.join("selected.json"), &selection.source)
+            .save(&via.join("selected.json"), &selection.source, true)
             .is_err()
     );
     assert_eq!(fs::read_link(&selected).unwrap(), circular);
     assert!(
         recording
-            .save(&moved, &selection.source)
+            .save(&moved, &selection.source, true)
             .unwrap_err()
             .contains("distinct")
     );
@@ -522,7 +561,7 @@ fn new_results_can_be_saved_without_permission_to_create_subdirectories() {
         let recording = opened.run().unwrap();
         let result = outputs.join(result);
 
-        recording.save(&result, &opened.source).unwrap();
+        recording.save(&result, &opened.source, true).unwrap();
 
         assert_eq!(results::load(result).unwrap().trace, recording.data.trace);
     }
@@ -599,7 +638,7 @@ fn new_results_inherit_the_same_acl_as_a_directly_created_file() {
     );
 
     fs::remove_file(&result).unwrap();
-    recording.save(&result, &selection.source).unwrap();
+    recording.save(&result, &selection.source, true).unwrap();
 
     assert_eq!(acl(), expected);
     assert_eq!(results::load(result).unwrap().trace, recording.data.trace);
@@ -660,7 +699,7 @@ fn encrypted_results_are_rejected_before_writing_and_before_replacement() {
     );
     assert!(
         pending
-            .replace(&result, |_| Ok(()))
+            .replace(&result, true, |_| Ok(()))
             .unwrap_err()
             .contains("EFS")
     );
@@ -706,7 +745,7 @@ fn save_can_replace_a_result_without_reading_its_contents() {
     let selection = OpenedScenario::open(&input).unwrap();
     let recording = selection.run().unwrap();
 
-    recording.save(&result, &selection.source).unwrap();
+    recording.save(&result, &selection.source, true).unwrap();
 
     #[cfg(unix)]
     {
@@ -750,11 +789,12 @@ fn save_survives_an_input_directory_becoming_a_file() {
     let selection = OpenedScenario::open(&input).unwrap();
     let recording = selection.run().unwrap();
 
-    fs::rename(&parent, directory.0.join("moved")).unwrap();
+    fs::rename(&input, directory.0.join("moved.json")).unwrap();
+    fs::remove_dir(&parent).unwrap();
     fs::write(&parent, "a regular file").unwrap();
 
     for _ in 0..2 {
-        recording.save(&saved, &selection.source).unwrap();
+        recording.save(&saved, &selection.source, true).unwrap();
         assert_eq!(results::load(&saved).unwrap().trace, recording.data.trace);
     }
 }
@@ -787,7 +827,7 @@ fn opened_scenario_allows_exclusive_edits_and_keeps_the_recorded_input() {
 
     assert!(
         recording
-            .save(&moved, &selection.source)
+            .save(&moved, &selection.source, true)
             .unwrap_err()
             .contains("distinct")
     );
@@ -827,18 +867,31 @@ fn close_waits_from_the_save_picker_through_replacement_and_allows_retry() {
     let mut events = gpui::VisualTestContext::from_window(window, &app);
 
     for (destination, request_close) in [(&input, true), (&retry, false), (&saved, true)] {
-        view.update(&mut app, Desktop::save);
+        start_save(&mut app, &view);
         app.run_until_parked();
 
         assert!(app.did_prompt_for_new_path());
 
         app.simulate_new_path_selection(|_| Some(destination.clone()));
 
+        if destination == &saved {
+            // Dispatch the picker response and existence probe before queuing the save worker.
+            assert!(app.dispatcher.tick(false));
+            assert!(app.dispatcher.tick(true));
+            assert!(app.dispatcher.tick(false));
+            assert!(app.read(|cx| {
+                matches!(view.read(cx).activity, Activity::Saving { .. })
+                    && cx.windows().contains(&window)
+            }));
+            assert!(!saved.exists(), "the save worker has not run yet");
+        }
+
         if request_close {
             assert!(
                 !events.simulate_close(),
-                "close arrived before the picker response was dispatched"
+                "close must wait for the pending save"
             );
+            assert!(app.read(|cx| cx.windows().contains(&window)));
         }
 
         app.run_until_parked();
@@ -868,7 +921,7 @@ fn cancelling_the_save_picker_honors_only_a_requested_close() {
     let mut events = gpui::VisualTestContext::from_window(window, &app);
 
     for request_close in [false, true] {
-        view.update(&mut app, Desktop::save);
+        start_save(&mut app, &view);
 
         if request_close {
             assert!(
@@ -885,6 +938,55 @@ fn cancelling_the_save_picker_honors_only_a_requested_close() {
     }
 
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+
+    app.quit();
+}
+
+#[test]
+fn replacing_a_result_requires_confirmation_after_the_picker() {
+    let directory = Directory::new("replace-confirmation");
+    let input = directory.0.join("scenario.json");
+    let saved = directory.0.join("result.json");
+    let mut app = gpui::TestAppContext::single();
+    let (_, view) = window_with_recording(&mut app, &input);
+    let recording = app.read(|cx| view.read(cx).recording.clone().unwrap());
+
+    for answer in ["Cancel", "Replace"] {
+        start_save(&mut app, &view);
+        app.run_until_parked();
+        app.simulate_new_path_selection(|_| Some(saved.clone()));
+
+        if answer == "Cancel" {
+            assert!(!saved.exists());
+            fs::write(&saved, "created after the picker").unwrap();
+        }
+
+        app.run_until_parked();
+
+        assert!(app.has_pending_prompt());
+        assert_eq!(
+            fs::read_to_string(&saved).unwrap(),
+            "created after the picker"
+        );
+
+        app.simulate_prompt_answer(answer);
+        app.run_until_parked();
+
+        app.read(|cx| {
+            let desktop = view.read(cx);
+            assert!(matches!(desktop.activity, Activity::Idle));
+            assert!(Arc::ptr_eq(desktop.recording.as_ref().unwrap(), &recording));
+        });
+
+        if answer == "Cancel" {
+            assert_eq!(
+                fs::read_to_string(&saved).unwrap(),
+                "created after the picker"
+            );
+        } else {
+            assert_eq!(results::load(&saved).unwrap().trace, recording.data.trace);
+        }
+    }
 
     app.quit();
 }

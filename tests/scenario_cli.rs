@@ -127,7 +127,9 @@ fn cli_and_desktop_save_the_same_bounded_recording(#[case] limit: u64, #[case] c
 
     for _ in 0..2 {
         let recording = scenario.run().unwrap();
-        recording.save(&desktop_output, &scenario.source).unwrap();
+        recording
+            .save(&desktop_output, &scenario.source, true)
+            .unwrap();
 
         assert_eq!(fs::read_to_string(&desktop_output).unwrap(), json);
         assert_eq!(recording.data.trace, saved.trace);
@@ -178,11 +180,38 @@ fn staging_one_new_file_needs_only_a_sibling_and_cleans_up_on_failure() {
 
     assert!(
         staged
-            .replace(&result, |_| Err("cancelled".into()))
+            .replace(&result, true, |_| Err("cancelled".into()))
             .is_err()
     );
     assert!(!result.exists());
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
+}
+
+#[test]
+fn publishing_a_new_result_rejects_a_file_created_after_the_last_check() {
+    let directory = RunDirectory::new("new-result-conflict");
+    let result = directory.0.join("result.json");
+    let staged = output::StagedOutput::new(&result, "new result", None).unwrap();
+
+    let failure = staged.replace(&result, false, |_| {
+        fs::write(&result, "another process's result").unwrap();
+        Ok(())
+    });
+
+    assert!(failure.is_err());
+    assert_eq!(
+        fs::read_to_string(&result).unwrap(),
+        "another process's result"
+    );
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 2);
+
+    let fresh = directory.0.join("fresh.json");
+    output::StagedOutput::new(&fresh, "new result", None)
+        .unwrap()
+        .replace(&fresh, false, |_| Ok(()))
+        .unwrap();
+    assert_eq!(fs::read_to_string(fresh).unwrap(), "new result");
+    assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 3);
 }
 
 #[cfg(unix)]
@@ -208,7 +237,7 @@ fn an_existing_results_permissions_apply_during_staging_and_after_replacement() 
     assert_eq!(fs::read_to_string(&result).unwrap(), "previous result");
 
     fs::set_permissions(&result, fs::Permissions::from_mode(0o400)).unwrap();
-    staged.replace(&result, |_| Ok(())).unwrap();
+    staged.replace(&result, true, |_| Ok(())).unwrap();
 
     assert_eq!(mode(&result), 0o400);
     assert_eq!(fs::read_to_string(result).unwrap(), "new result");
@@ -252,7 +281,7 @@ fn a_removed_replacement_destination_can_be_retried_as_a_new_file() {
 
     fs::remove_file(&result).unwrap();
 
-    assert!(staged.replace(&result, |_| Ok(())).is_err());
+    assert!(staged.replace(&result, true, |_| Ok(())).is_err());
     assert!(!result.exists());
     assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
 
@@ -537,7 +566,7 @@ fn directory_endings_on_file_arguments_preserve_previous_results() {
     );
     assert!(
         recording
-            .save(&with_ending(&result, "/."), &opened.source)
+            .save(&with_ending(&result, "/."), &opened.source, true)
             .is_err_and(|error| error.contains("filename"))
     );
 
@@ -701,7 +730,7 @@ fn unresolved_output_links_preserve_both_outputs(#[case] link: usize, #[case] ot
         let error = opened
             .run()
             .unwrap()
-            .save(chosen, &opened.source)
+            .save(chosen, &opened.source, true)
             .unwrap_err();
 
         assert!(error.contains("symbolic link"), "{error}");
@@ -730,7 +759,7 @@ fn a_link_appearing_after_staging_is_preserved() {
 
     assert!(
         staged
-            .replace(&result, |_| Ok(()))
+            .replace(&result, true, |_| Ok(()))
             .unwrap_err()
             .contains("symbolic link")
     );
@@ -763,7 +792,7 @@ fn retargeting_a_chosen_link_keeps_both_files_intact() {
     assert!(create_output_link(&next, &link));
 
     let error = staged
-        .replace(&destination, |staged| {
+        .replace(&destination, true, |staged| {
             files::check_destination(staged, &link, &destination, &inputs)
         })
         .unwrap_err();

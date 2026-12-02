@@ -48,12 +48,20 @@ pub(super) struct Recording {
 impl Recording {
     /// Replaces the destination with the validated run after staging its complete contents.
     /// Both inputs keep their chosen names and file identities protected across edits and renames.
-    pub fn save(&self, path: &Path, selected: &ScenarioFile) -> Result<(), String> {
+    /// Without overwrite consent, a destination created during Save is left intact.
+    pub fn save(
+        &self,
+        path: &Path,
+        selected: &ScenarioFile,
+        overwrite: bool,
+    ) -> Result<(), String> {
         let inputs = [self.source.as_ref(), selected];
         let destination = output_path(path, &inputs)?;
 
-        StagedOutput::new(&destination, &self.json, None)?.replace(&destination, |staged| {
-            check_destination(staged, path, &destination, &inputs)
-        })
+        StagedOutput::new(&destination, &self.json, None)?.replace(
+            &destination,
+            overwrite,
+            |staged| check_destination(staged, path, &destination, &inputs),
+        )
     }
 }
