@@ -30,6 +30,21 @@ fn copy_acl(destination: &Path, file: &File) -> io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
 
     let path = CString::new(destination.as_os_str().as_bytes())?;
+    // NFSv4 can expose its own ACL even when POSIX ACL lookup reports no data or support.
+    let native_size = unsafe {
+        libc::getxattr(
+            path.as_ptr(),
+            c"system.nfs4_acl".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    check_native_acl(if native_size < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    })?;
+
     let name = c"system.posix_acl_access".as_ptr();
     let mut acl = vec![0u8; 65536]; // Linux's maximum size for an extended attribute.
     // Both names are NUL-terminated and the buffer is valid for its full length.
@@ -59,12 +74,40 @@ fn copy_acl(destination: &Path, file: &File) -> io::Result<()> {
     if unsafe { libc::fremovexattr(file.as_raw_fd(), name) } != 0 {
         let e = io::Error::last_os_error();
 
-        if e.raw_os_error() != Some(libc::ENODATA) {
+        if !matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
             return Err(e);
         }
     }
 
     Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn check_native_acl(lookup: io::Result<()>) -> io::Result<()> {
+    match lookup {
+        Ok(()) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "existing file uses an NFSv4 ACL that cannot be preserved. Choose a new filename",
+        )),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) => {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "android")))]
+#[test]
+fn native_acl_must_be_absent_before_replacing_a_file() {
+    let error = check_native_acl(Ok(())).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+
+    for code in [libc::ENODATA, libc::EOPNOTSUPP] {
+        assert!(check_native_acl(Err(io::Error::from_raw_os_error(code))).is_ok());
+    }
+
+    let error = check_native_acl(Err(io::Error::from_raw_os_error(libc::EACCES))).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EACCES));
 }
 
 #[cfg(target_vendor = "apple")]

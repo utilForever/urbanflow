@@ -8,6 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(windows))]
 use same_file::Handle;
 
 use super::{output::StagedOutput, scenario};
@@ -240,6 +241,101 @@ type FileId = (u64, u64);
 #[cfg(not(unix))]
 type FileId = Handle;
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct Handle {
+    // Holding the file open prevents its ID from being recycled during comparisons.
+    _file: File,
+    identity: (u64, [u8; 16]),
+}
+
+#[cfg(windows)]
+impl Handle {
+    fn from_file(file: File) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{
+            ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+            GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+        };
+
+        let mut info = FILE_ID_INFO::default();
+
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+
+            if !matches!(
+                error.raw_os_error().map(|code| code as u32),
+                Some(ERROR_INVALID_FUNCTION | ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)
+            ) {
+                return Err(error);
+            }
+
+            let mut filesystem = [0u16; 260];
+
+            if unsafe {
+                GetVolumeInformationByHandleW(
+                    file.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    filesystem.as_mut_ptr(),
+                    filesystem.len() as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+
+            let end = filesystem
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(filesystem.len());
+            if end == 0 || String::from_utf16_lossy(&filesystem[..end]).eq_ignore_ascii_case("ReFS")
+            {
+                return Err(error);
+            }
+
+            // Older filesystems can expose only the legacy ID; ReFS requires all 128 bits.
+            let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut legacy) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            info.VolumeSerialNumber = u64::from(legacy.dwVolumeSerialNumber);
+            let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
+            info.FileId.Identifier = [0; 16];
+            info.FileId.Identifier[..8].copy_from_slice(&index.to_le_bytes());
+        }
+
+        Ok(Self {
+            _file: file,
+            identity: (info.VolumeSerialNumber, info.FileId.Identifier),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl PartialEq for Handle {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+#[cfg(windows)]
+impl Eq for Handle {}
+
 fn file_id(path: &Path) -> Result<Option<FileId>, String> {
     #[cfg(unix)]
     let id = fs::metadata(path).map(|file| (file.dev(), file.ino()));
@@ -274,4 +370,44 @@ fn file_id(path: &Path) -> Result<Option<FileId>, String> {
         }
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_identity_compares_the_volume_and_all_identifier_bytes() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let path = std::env::temp_dir().join(format!("urbanflow-identity-{}", std::process::id()));
+    let original = Handle::from_file(File::create_new(&path).unwrap()).unwrap();
+    let mut other = file_id(&path).unwrap().unwrap();
+    assert_eq!(original, other);
+    let mut info = FILE_ID_INFO::default();
+    assert_ne!(
+        unsafe {
+            GetFileInformationByHandleEx(
+                original._file.as_raw_handle(),
+                FileIdInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ID_INFO>() as u32,
+            )
+        },
+        0
+    );
+    assert_eq!(
+        original.identity,
+        (info.VolumeSerialNumber, info.FileId.Identifier)
+    );
+
+    // ReFS IDs can differ only in the upper half that the legacy API does not return.
+    other.identity.1[15] ^= 1;
+    assert_ne!(original, other);
+    other.identity.1[15] ^= 1;
+    other.identity.0 ^= 1u64 << 63;
+    assert_ne!(original, other);
+
+    drop((original, other));
+    fs::remove_file(path).unwrap();
 }

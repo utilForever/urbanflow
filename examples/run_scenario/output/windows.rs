@@ -10,9 +10,11 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, EqualSid,
-    GROUP_SECURITY_INFORMATION, GetAclInformation, GetSecurityDescriptorControl,
+    GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, INHERIT_ONLY_ACE, IsWellKnownSid, LABEL_SECURITY_INFORMATION,
     OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED, SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    SE_DACL_PROTECTED, SYSTEM_MANDATORY_LABEL_ACE, SetKernelObjectSecurity,
+    UNPROTECTED_DACL_SECURITY_INFORMATION, WinMediumLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ENCRYPTED, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
@@ -23,22 +25,26 @@ struct Descriptor {
     owner: PSID,
     group: PSID,
     dacl: *mut ACL,
+    label: *mut ACL,
 }
 
 impl Descriptor {
     fn read(file: &File) -> io::Result<Self> {
-        let (mut raw, mut owner, mut group, mut dacl) =
-            (null_mut(), null_mut(), null_mut(), null_mut());
+        let (mut raw, mut owner, mut group, mut dacl, mut label) =
+            (null_mut(), null_mut(), null_mut(), null_mut(), null_mut());
         // The descriptor owns the SIDs and ACL returned by GetSecurityInfo.
         let status = unsafe {
             GetSecurityInfo(
                 file.as_raw_handle(),
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                OWNER_SECURITY_INFORMATION
+                    | GROUP_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | LABEL_SECURITY_INFORMATION,
                 &mut owner,
                 &mut group,
                 &mut dacl,
-                null_mut(),
+                &mut label,
                 &mut raw,
             )
         };
@@ -52,7 +58,41 @@ impl Descriptor {
             owner,
             group,
             dacl,
+            label,
         })
+    }
+
+    fn integrity(&self) -> io::Result<Option<(u32, &[u8])>> {
+        if self.label.is_null() || unsafe { (*self.label).AceCount } == 0 {
+            return Ok(None);
+        }
+
+        if unsafe { (*self.label).AceCount } != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "multiple mandatory integrity labels cannot be preserved",
+            ));
+        }
+
+        let mut entry = null_mut();
+        if unsafe { GetAce(self.label, 0, &mut entry) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // LABEL_SECURITY_INFORMATION returns only mandatory label entries.
+        let label = unsafe { &*entry.cast::<SYSTEM_MANDATORY_LABEL_ACE>() };
+        let sid = (&raw const label.SidStart).cast_mut().cast();
+
+        // An absent label means Medium with NO_WRITE_UP (WinNT.h value 1).
+        if u32::from(label.Header.AceFlags) & INHERIT_ONLY_ACE != 0
+            || (label.Mask == 1 && unsafe { IsWellKnownSid(sid, WinMediumLabelSid) } != 0)
+        {
+            return Ok(None);
+        }
+
+        Ok(Some((label.Mask, unsafe {
+            slice::from_raw_parts(sid.cast(), GetLengthSid(sid) as usize)
+        })))
     }
 
     fn entries(&self) -> io::Result<Option<&[u8]>> {
@@ -93,6 +133,13 @@ impl Descriptor {
     }
 
     fn changes_from(&self, other: &Self) -> io::Result<u32> {
+        if self.integrity()? != other.integrity()? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "replacement would change the file's mandatory integrity policy",
+            ));
+        }
+
         let protected = self.protected()?;
         let mut parts = 0;
 
@@ -171,4 +218,91 @@ pub(super) fn preserve(destination: &Path, staged: &Path, file: &File) -> io::Re
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::{GetSecurityDescriptorSacl, SetFileSecurityW};
+
+    fn descriptor(sddl: &str) -> Descriptor {
+        let text: Vec<_> = sddl.encode_utf16().chain([0]).collect();
+        let mut raw = null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    text.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut raw,
+                    null_mut(),
+                )
+            },
+            0
+        );
+        let (mut present, mut defaulted, mut label) = (0, 0, null_mut());
+        assert_ne!(
+            unsafe { GetSecurityDescriptorSacl(raw, &mut present, &mut label, &mut defaulted) },
+            0
+        );
+        Descriptor {
+            raw,
+            owner: null_mut(),
+            group: null_mut(),
+            dacl: null_mut(),
+            label,
+        }
+    }
+
+    #[test]
+    fn integrity_comparison_keeps_default_medium_and_checks_policy() {
+        let implicit = descriptor("D:");
+        let medium = descriptor("S:(ML;;NW;;;ME)");
+        let inherited_medium = descriptor("S:(ML;ID;NW;;;ME)");
+        let low = descriptor("S:(ML;;NW;;;LW)");
+        let restricted_medium = descriptor("S:(ML;;NWNR;;;ME)");
+
+        assert_eq!(implicit.changes_from(&medium).unwrap(), 0);
+        assert_eq!(medium.changes_from(&inherited_medium).unwrap(), 0);
+        assert!(medium.changes_from(&low).is_err());
+        assert!(medium.changes_from(&restricted_medium).is_err());
+    }
+
+    #[test]
+    fn integrity_change_rejects_staging_and_replacement() {
+        use super::super::StagedOutput;
+
+        let directory =
+            std::env::temp_dir().join(format!("urbanflow-integrity-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("result.json");
+        fs::write(&path, "previous result").unwrap();
+        let staged = StagedOutput::new(&path, "replacement", None).unwrap();
+        let low = descriptor("S:(ML;;NW;;;LW)");
+        let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        assert_ne!(
+            unsafe { SetFileSecurityW(name.as_ptr(), LABEL_SECURITY_INFORMATION, low.raw) },
+            0
+        );
+
+        assert!(
+            staged
+                .replace(&path, |_| Ok(()))
+                .unwrap_err()
+                .contains("integrity policy")
+        );
+        assert!(
+            StagedOutput::new(&path, "replacement", None)
+                .err()
+                .unwrap()
+                .contains("integrity policy")
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "previous result");
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
