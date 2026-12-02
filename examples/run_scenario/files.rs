@@ -65,7 +65,11 @@ impl ScenarioFile {
     fn matches_file(&self, existing: &FileId) -> Result<bool, String> {
         #[cfg(unix)]
         let matches_opened = (self.handle.dev(), self.handle.ino()) == *existing;
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let matches_opened = Handle::read_identity(&self.handle.file)
+            .map_err(|e| format!("{}: {e}", self.path.display()))?
+            == existing.identity;
+        #[cfg(not(any(unix, windows)))]
         let matches_opened = self.handle == *existing;
 
         if matches_opened {
@@ -244,14 +248,20 @@ type FileId = Handle;
 #[cfg(windows)]
 #[derive(Debug)]
 struct Handle {
-    // Holding the file open prevents its ID from being recycled during comparisons.
-    _file: File,
+    // Keep the opened object available after its paths move.
+    file: File,
     identity: (u64, [u8; 16]),
 }
 
 #[cfg(windows)]
 impl Handle {
     fn from_file(file: File) -> io::Result<Self> {
+        let identity = Self::read_identity(&file)?;
+        Ok(Self { file, identity })
+    }
+
+    // FAT IDs can change on rename, so retained inputs must query the handle again.
+    fn read_identity(file: &File) -> io::Result<(u64, [u8; 16])> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Foundation::{
             ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
@@ -319,10 +329,7 @@ impl Handle {
             info.FileId.Identifier[..8].copy_from_slice(&index.to_le_bytes());
         }
 
-        Ok(Self {
-            _file: file,
-            identity: (info.VolumeSerialNumber, info.FileId.Identifier),
-        })
+        Ok((info.VolumeSerialNumber, info.FileId.Identifier))
     }
 }
 
@@ -377,29 +384,54 @@ fn file_id(path: &Path) -> Result<Option<FileId>, String> {
 fn windows_identity_compares_the_volume_and_all_identifier_bytes() {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
 
-    let path = std::env::temp_dir().join(format!("urbanflow-identity-{}", std::process::id()));
-    let original = Handle::from_file(File::create_new(&path).unwrap()).unwrap();
+    let mut attempt = 0u64;
+    let directory = loop {
+        let path = std::env::temp_dir().join(format!(
+            "urbanflow-identity-{}-{attempt}",
+            std::process::id()
+        ));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+            Err(e) => panic!("{}: {e}", path.display()),
+        }
+    };
+    let path = directory.join("a.json");
+    let mut original = Handle::from_file(File::create_new(&path).unwrap()).unwrap();
     let mut other = file_id(&path).unwrap().unwrap();
     assert_eq!(original, other);
     let mut info = FILE_ID_INFO::default();
-    assert_ne!(
-        unsafe {
-            GetFileInformationByHandleEx(
-                original._file.as_raw_handle(),
-                FileIdInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            )
-        },
-        0
-    );
-    assert_eq!(
-        original.identity,
-        (info.VolumeSerialNumber, info.FileId.Identifier)
-    );
+    if unsafe {
+        GetFileInformationByHandleEx(
+            original.file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    } != 0
+    {
+        assert_eq!(
+            original.identity,
+            (info.VolumeSerialNumber, info.FileId.Identifier)
+        );
+    } else {
+        let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
+        assert_ne!(
+            unsafe { GetFileInformationByHandle(original.file.as_raw_handle(), &mut legacy) },
+            0
+        );
+        let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
+        let mut identifier = [0; 16];
+        identifier[..8].copy_from_slice(&index.to_le_bytes());
+        assert_eq!(
+            original.identity,
+            (u64::from(legacy.dwVolumeSerialNumber), identifier)
+        );
+    }
 
     // ReFS IDs can differ only in the upper half that the legacy API does not return.
     other.identity.1[15] ^= 1;
@@ -408,6 +440,23 @@ fn windows_identity_compares_the_volume_and_all_identifier_bytes() {
     other.identity.0 ^= 1u64 << 63;
     assert_ne!(original, other);
 
-    drop((original, other));
-    fs::remove_file(path).unwrap();
+    drop(other);
+
+    let renamed = directory.join("a-much-longer-scenario-name.json");
+    fs::rename(&path, &renamed).unwrap();
+    // Model a stale pre-rename FAT ID even when the test volume keeps IDs stable.
+    original.identity.1[0] ^= 1;
+    let input = ScenarioFile {
+        path: path.clone(),
+        resolved_path: path,
+        handle: original,
+    };
+    assert!(
+        output_path(&renamed, &[&input])
+            .unwrap_err()
+            .contains("distinct")
+    );
+
+    drop(input);
+    fs::remove_dir_all(directory).unwrap();
 }
