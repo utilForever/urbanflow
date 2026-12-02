@@ -4,6 +4,17 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, fchown};
 use std::path::Path;
 
 pub(super) fn preserve(destination: &Path, _staged: &Path, file: &File) -> io::Result<()> {
+    if !cfg!(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple"
+    )) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "preserving existing file access rules is unsupported on this Unix target. Choose a new filename",
+        ));
+    }
+
     let original = fs::metadata(destination)?;
     let staged = file.metadata()?;
     let owner = (original.uid() != staged.uid()).then_some(original.uid());
@@ -21,6 +32,31 @@ pub(super) fn preserve(destination: &Path, _staged: &Path, file: &File) -> io::R
     apple_acl::apply(Some(destination), file)?;
 
     Ok(())
+}
+
+#[cfg(all(
+    test,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
+#[test]
+fn unsupported_unix_can_create_but_cannot_replace_an_output() {
+    use super::{NameProbe, StagedOutput};
+
+    let directory = NameProbe::new(&std::env::temp_dir().join("result.json"), None).unwrap();
+    let path = &directory.0;
+    StagedOutput::new(path, "previous result", None)
+        .unwrap()
+        .replace(path, false, |_| Ok(()))
+        .unwrap();
+
+    assert!(
+        StagedOutput::new(path, "replacement", None)
+            .err()
+            .unwrap()
+            .contains("unsupported on this Unix target")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "previous result");
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

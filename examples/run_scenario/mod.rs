@@ -30,8 +30,10 @@ const USAGE: &str = "usage: cargo run --example run_scenario -- <scenario.json> 
 /// Replacements use sibling directories
 /// and retain the existing owner, group, and access rules. Native filename lookup
 /// rejects equivalent names even when both outputs are absent. A permission-copy
-/// failure, a Linux NFSv4 ACL, differing Windows mandatory integrity policies, or an
-/// existing Windows EFS-encrypted file stops that replacement.
+/// failure, a Linux NFSv4 ACL, differing Windows mandatory integrity policies, Windows
+/// Central Access Policies or resource attributes, or an existing Windows EFS-encrypted
+/// file stops that replacement. Other Unix targets without ACL preservation reject
+/// existing-file replacement; saving to a new filename remains available.
 /// Files are then renamed: HTML first, JSON last. Each replacement is atomic,
 /// but the pair is not a filesystem transaction: a final JSON rename failure
 /// can leave the new HTML installed.

@@ -9,12 +9,13 @@ use std::slice;
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    ACL, ACL_SIZE_INFORMATION, AclSizeInformation, DACL_SECURITY_INFORMATION, EqualSid,
-    GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
-    GetSecurityDescriptorControl, INHERIT_ONLY_ACE, IsWellKnownSid, LABEL_SECURITY_INFORMATION,
-    OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SE_DACL_PROTECTED, SYSTEM_MANDATORY_LABEL_ACE, SetKernelObjectSecurity,
-    UNPROTECTED_DACL_SECURITY_INFORMATION, WinMediumLabelSid,
+    ACL, ACL_SIZE_INFORMATION, ATTRIBUTE_SECURITY_INFORMATION, AclSizeInformation,
+    DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION, GetAce, GetAclInformation,
+    GetLengthSid, GetSecurityDescriptorControl, INHERIT_ONLY_ACE, IsWellKnownSid,
+    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, SCOPE_SECURITY_INFORMATION, SE_DACL_PROTECTED,
+    SYSTEM_MANDATORY_LABEL_ACE, SetKernelObjectSecurity, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    WinMediumLabelSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ENCRYPTED, FILE_READ_ATTRIBUTES, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
@@ -30,6 +31,7 @@ struct Descriptor {
 
 impl Descriptor {
     fn read(file: &File) -> io::Result<Self> {
+        reject_extended_policies(file)?;
         let (mut raw, mut owner, mut group, mut dacl, mut label) =
             (null_mut(), null_mut(), null_mut(), null_mut(), null_mut());
         // The descriptor owns the SIDs and ACL returned by GetSecurityInfo.
@@ -174,6 +176,42 @@ impl Drop for Descriptor {
     }
 }
 
+fn reject_extended_policies(file: &File) -> io::Result<()> {
+    let (mut raw, mut policies) = (null_mut(), null_mut());
+    // These SACL subsets need only READ_CONTROL and remain separate from integrity labels.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            SCOPE_SECURITY_INFORMATION | ATTRIBUTE_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut policies,
+            &mut raw,
+        )
+    };
+
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+
+    let result = check_extended_policies(policies);
+    unsafe { LocalFree(raw) };
+    result
+}
+
+fn check_extended_policies(policies: *mut ACL) -> io::Result<()> {
+    if policies.is_null() || unsafe { (*policies).AceCount } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "file uses a central access policy or resource attributes that cannot be preserved. Choose a new filename",
+        ))
+    }
+}
+
 pub(super) fn preserve(destination: &Path, staged: &Path, file: &File) -> io::Result<()> {
     let original = File::options()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
@@ -227,8 +265,9 @@ mod tests {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        SetNamedSecurityInfoW,
     };
-    use windows_sys::Win32::Security::{GetSecurityDescriptorSacl, SetFileSecurityW};
+    use windows_sys::Win32::Security::GetSecurityDescriptorSacl;
 
     fn descriptor(sddl: &str) -> Descriptor {
         let text: Vec<_> = sddl.encode_utf16().chain([0]).collect();
@@ -273,36 +312,79 @@ mod tests {
     }
 
     #[test]
-    fn integrity_change_rejects_staging_and_replacement() {
-        use super::super::StagedOutput;
+    fn central_policies_and_resource_attributes_are_rejected() {
+        for sddl in ["D:", "S:"] {
+            assert!(check_extended_policies(descriptor(sddl).label).is_ok());
+        }
 
-        let directory =
-            std::env::temp_dir().join(format!("urbanflow-integrity-{}", std::process::id()));
-        fs::create_dir(&directory).unwrap();
-        let path = directory.join("result.json");
-        fs::write(&path, "previous result").unwrap();
-        let staged = StagedOutput::new(&path, "replacement", None).unwrap();
-        let low = descriptor("S:(ML;;NW;;;LW)");
+        for sddl in [
+            "S:(SP;;;;;S-1-17-1)",
+            r#"S:(RA;;;;;WD;("Project",TS,0,"Urbanflow"))"#,
+        ] {
+            assert_eq!(
+                check_extended_policies(descriptor(sddl).label)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::Unsupported
+            );
+        }
+    }
+
+    fn assert_policy_rejects_staging_and_replacement(sddl: &str, parts: u32, message: &str) {
+        use super::super::{NameProbe, StagedOutput};
+
+        let directory = NameProbe::new(&std::env::temp_dir().join("result.json"), None).unwrap();
+        let path = &directory.0;
+        fs::write(path, "previous result").unwrap();
+        let staged = StagedOutput::new(path, "replacement", None).unwrap();
+        let policy = descriptor(sddl);
         let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        assert_ne!(
-            unsafe { SetFileSecurityW(name.as_ptr(), LABEL_SECURITY_INFORMATION, low.raw) },
-            0
+        assert_eq!(
+            unsafe {
+                SetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    parts,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    policy.label,
+                )
+            },
+            ERROR_SUCCESS
         );
 
         assert!(
             staged
-                .replace(&path, true, |_| Ok(()))
+                .replace(path, true, |_| Ok(()))
                 .unwrap_err()
-                .contains("integrity policy")
+                .contains(message)
         );
         assert!(
-            StagedOutput::new(&path, "replacement", None)
+            StagedOutput::new(path, "replacement", None)
                 .err()
                 .unwrap()
-                .contains("integrity policy")
+                .contains(message)
         );
-        assert_eq!(fs::read_to_string(&path).unwrap(), "previous result");
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
-        fs::remove_dir_all(directory).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), "previous result");
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn integrity_change_rejects_staging_and_replacement() {
+        assert_policy_rejects_staging_and_replacement(
+            "S:(ML;;NW;;;LW)",
+            LABEL_SECURITY_INFORMATION,
+            "integrity policy",
+        );
+    }
+
+    #[test]
+    fn resource_attributes_reject_staging_and_replacement() {
+        assert_policy_rejects_staging_and_replacement(
+            r#"S:(RA;;;;;WD;("Project",TS,0,"Urbanflow"))"#,
+            ATTRIBUTE_SECURITY_INFORMATION,
+            "resource attributes",
+        );
     }
 }
